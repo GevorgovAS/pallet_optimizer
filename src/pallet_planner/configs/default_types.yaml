@@ -1,0 +1,39 @@
+# Каталог типоразмеров. Размеры в миллиметрах.
+pallets:
+  euro:
+    width: 1200
+    length: 800
+    base_height: 144
+
+boxes:
+  red:
+    length: 400
+    width: 300
+    height: 250
+    color: "#dc4545"
+  yellow:
+    length: 300
+    width: 250
+    height: 200
+    color: "#e4bd31"
+  green:
+    length: 250
+    width: 200
+    height: 180
+    color: "#3b9960"
+  black:
+    length: 200
+    width: 150
+    height: 150
+    color: "#343a40"
+  blue:
+    length: 350
+    width: 250
+    height: 220
+    color: "#367dc4"
+  orange:
+    length: 180
+    width: 120
+    height: 120
+    color: "#e68b32"
+

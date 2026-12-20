@@ -1,47 +1,21 @@
 """Calculate, inspect and audit pallet layouts without running robot motion."""
 import argparse
+import webbrowser
 import colorsys
 from dataclasses import asdict
 from html import escape
 import json
 from pathlib import Path
-import random
+import yaml
+import re
+from math import isfinite
 import sys
 from time import perf_counter
-import webbrowser
+
 
 sys.path.insert(0, str(Path(__file__).parent / "src"))
 from pallet_planner import Box, Pallet
 from pallet_planner.batch import BatchPlanner, bonding, seam_overlap, support, validate_batch
-
-
-def load_catalog():
-    return json.loads((Path(__file__).parent / 'config/box_catalog.json').read_text())
-
-
-def color_job(tokens):
-    catalog = load_catalog()
-    if len(tokens) % 2:
-        raise ValueError('Expected pairs: red 200 yellow 157 green 245 black 71')
-    quantities = {}
-    for name, value in zip(tokens[::2], tokens[1::2]):
-        name = name.lower()
-        if name not in catalog:
-            raise ValueError(f'Unknown box type {name!r}; choose: {", ".join(catalog)}')
-        try:
-            quantity = int(value)
-        except ValueError:
-            raise ValueError(f'Invalid quantity for {name}: {value!r}') from None
-        if quantity < 0:
-            raise ValueError(f'Quantity for {name} cannot be negative')
-        quantities[name] = quantities.get(name, 0) + quantity
-    items = [dict(sku=name, quantity=quantity,
-                  **{key: catalog[name][key] for key in ('width', 'length', 'height')})
-             for name, quantity in quantities.items() if quantity]
-    if not items:
-        raise ValueError('At least one box is required')
-    return {'units': 'mm', 'pallet': {'width': 1200, 'length': 800,
-            'max_height': 1800, 'base_height': 144}, 'boxes': items}
 
 
 def load_job(document):
@@ -65,38 +39,6 @@ def load_job(document):
             boxes.append(Box(str(instance_id) if instance_id is not None else f"box_{len(boxes)+1:05d}",
                              sku, *(float(item[key])/1000 for key in ("width", "length", "height"))))
     return pallet, boxes
-
-
-def demo_job(count=500, seed=7):
-    rng = random.Random(seed)
-    types = [
-        ("SKU_A", 400, 300, 250), ("SKU_B", 300, 250, 200),
-        ("SKU_C", 250, 200, 180), ("SKU_D", 200, 150, 150),
-        ("SKU_E", 400, 300, 200), ("SKU_F", 180, 120, 120),
-    ]
-    boxes = []
-    for index in range(count):
-        sku, w, l, h = rng.choice(types)
-        boxes.append({"instance_id": f"box_{index+1:05d}", "sku": sku,
-                      "width": w, "length": l, "height": h})
-    return {"units": "mm", "pallet": {"width": 1200, "length": 800,
-            "max_height": 1800, "base_height": 144}, "boxes": boxes}
-
-
-def example_job(count=500, seed=None):
-    if count < 20:
-        raise ValueError('example requires at least 20 boxes')
-    rng = random.Random(seed)
-    widths = rng.sample(range(180, 561, 10), 20)
-    lengths = rng.sample(range(120, 381, 10), 20)
-    heights = rng.sample(range(100, 301, 10), 20)
-    quantities = [1]*20
-    for _ in range(count-20):
-        quantities[rng.randrange(20)] += 1
-    items = [dict(sku=f'example_{i+1:02d}', width=widths[i], length=lengths[i],
-                  height=heights[i], quantity=quantities[i]) for i in range(20)]
-    return {'units': 'mm', 'pallet': {'width': 1200, 'length': 800,
-            'max_height': 1800, 'base_height': 144}, 'boxes': items}
 
 
 def assembly_diagram(pallet, placements, colors, added_ids=(), pattern_id='added-pattern'):
@@ -139,7 +81,7 @@ def assembly_diagram(pallet, placements, colors, added_ids=(), pattern_id='added
     return ''.join(out)
 
 
-def render_html(pallet, result, audit, input_boxes=None):
+def render_html(pallet, result, audit, input_boxes=None, catalog=None):
     added_ids = {box.instance_id for box in result.added}
     total_volume = sum(p.width*p.length*p.height for plan in result.pallets for p in plan)
     available_volume = len(result.pallets)*pallet.width*pallet.length*pallet.max_height
@@ -148,7 +90,7 @@ def render_html(pallet, result, audit, input_boxes=None):
     source_ids = {b.instance_id for b in input_boxes or []}
     delivered_originals = sum(p.instance_id in source_ids for plan in result.pallets for p in plan)
     skus = sorted({p.content_id for plan in result.pallets for p in plan} | set(source))
-    catalog = load_catalog()
+    catalog = catalog or {}
     colors = {}
     for i, sku in enumerate(skus):
         rgb = colorsys.hsv_to_rgb((i*0.61803398875) % 1, .60, .78)
@@ -292,50 +234,51 @@ def render_html(pallet, result, audit, input_boxes=None):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    if not argv:
-        argv = ['example', '--open']
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('boxes', nargs='*', metavar='TYPE COUNT', help='red 200 yellow 157 green 245 black 71')
-    parser.add_argument('--input', type=Path, help='JSON inventory in millimetres')
-    parser.add_argument('--output', type=Path)
-    parser.add_argument('--demo-count', type=int, default=500)
-    parser.add_argument('--seed', type=int)
-    parser.add_argument('--min-support', type=float, default=0.85)
-    parser.add_argument('--min-layer-fill', type=float, default=0.75,
-                        help='target occupied pallet area; partial layers allowed for full delivery')
-    parser.add_argument('--time-limit', type=float, default=0,
-                        help='optimization time budget in seconds; 0 searches without a time limit')
-    parser.add_argument('--max-additions', type=int, default=None,
-                        help='optional extra box count cap; 0 disables')
-    parser.add_argument('--max-addition-area', type=float, default=None,
-                        help='legacy option; full-delivery mode has no added-area cap')
-    parser.add_argument('--max-leftovers', type=int, default=0,
-                        help='legacy option; full-delivery mode does not defer boxes')
-    parser.add_argument('--list-types', action='store_true', help='show predefined types and dimensions in mm')
-    parser.add_argument('--open', action='store_true', help='open assembled pallet visualization in browser')
+    parser.add_argument('config', type=Path)
+    parser.add_argument('--no-open', action='store_true', help='Save reports without opening the browser')
     args = parser.parse_args(argv)
-    is_example = args.boxes == ['example']
-    if args.output is None:
-        args.output = Path('reports/example' if is_example else 'reports/batch')
-    if args.list_types:
-        for name, spec in load_catalog().items():
-            print(f'{name:8s} {spec["width"]} x {spec["length"]} x {spec["height"]} mm')
-        return 0
-    if args.input and args.boxes:
-        parser.error('Use either TYPE COUNT pairs or --input')
-    if args.demo_count <= 0:
-        parser.error('--demo-count must be positive')
     try:
-        if is_example:
-            document = example_job(args.demo_count, args.seed)
-        elif args.boxes:
-            document = color_job(args.boxes)
-        elif args.input:
-            document = json.loads(args.input.read_text())
-        else:
-            document = demo_job(args.demo_count, args.seed if args.seed is not None else 7)
-        if document.get('units', 'mm') != 'mm':
-            raise ValueError('Input units must be mm')
+        if args.config.suffix.lower() not in ('.yaml', '.yml'):
+            raise ValueError('Expected a YAML run file')
+        config = yaml.safe_load(args.config.read_text())
+        types = Path(config['types'])
+        if not types.is_absolute() and not types.exists():
+            types = args.config.parent / types
+        catalog = yaml.safe_load(types.read_text())
+        job, world, limits = (config[k] for k in ('input_data','world_settings','limitations'))
+        args.output = Path(config['output'])
+        def number(value, minimum=0, maximum=float('inf')):
+            if type(value) not in (int,float) or not isfinite(value) or not minimum <= value <= maximum:
+                raise ValueError(f'Invalid number: {value}')
+            return value
+        args.min_support = number(world['precent_of_box_support'],0,100)/100
+        args.min_layer_fill = number(world['precent_of_layer_filling'],0,100)/100
+        number(world['precent_of_pallet_filling'],0,100)
+        args.time_limit = number(limits['time_limit'])
+        if type(world['empty_box_allowed']) is not bool:
+            raise ValueError('empty_box_allowed must be boolean')
+        args.max_additions = None if world['empty_box_allowed'] else 0
+        args.max_leftovers, args.max_addition_area = 0, None
+        for key in ('max_pallet_height','max_pallet_volume','max_pallet_weight','max_pallet_boxes'):
+            if not number(limits[key]):
+                raise ValueError(key)
+        if type(limits['max_pallet_boxes']) is not int:
+            raise ValueError('max_pallet_boxes must be an integer')
+        groups = limits['box_in_pallet_allowed']
+        if not isinstance(groups,list) or not all(isinstance(g,list) and g and
+                all(k in catalog['boxes'] for k in g) for g in groups):
+            raise ValueError('Invalid box_in_pallet_allowed')
+        items, weights = [], {}
+        for sku, count in job['boxes'].items():
+            data = catalog['boxes'][sku]
+            if not re.fullmatch(r'#[0-9a-fA-F]{6}',data.get('color','#000000')):
+                raise ValueError(f'Invalid color for {sku}')
+            if 'weight' in data:
+                weights[sku] = number(data['weight'])
+            items.append(dict(data,sku=sku,quantity=count))
+        document = dict(units='mm', pallet=dict(catalog['pallets'][job['pallet']],
+                        max_height=limits['max_pallet_height']), boxes=items, config=config)
         pallet, boxes = load_job(document)
         if not boxes:
             raise ValueError('Empty inventory')
@@ -347,15 +290,25 @@ def main(argv=None):
             if now-last_progress >= 2:
                 print(f'[{now-started:.1f}s] {message}', flush=True)
                 last_progress = now
-        planner = BatchPlanner(min_support=args.min_support, progress=show_progress,
+        planner = BatchPlanner(gap=number(world['gap_btw_boxes'])/1000,
+                               edge_margin=number(world['gap_from_edge'])/1000,
+                               limits=limits, weights=weights, min_support=args.min_support, progress=show_progress,
                                min_layer_fill=args.min_layer_fill, ship_all=True)
         print(f'Planning {len(boxes)} boxes...', flush=True)
         result = planner.plan(pallet, boxes, max_leftovers=args.max_leftovers, max_additions=args.max_additions,
                               max_addition_area=args.max_addition_area, time_limit=args.time_limit)
         planning_seconds = perf_counter()-started
         print(f'Packing calculated in {planning_seconds:.2f}s. Validating...', flush=True)
-        audit = validate_batch(pallet, boxes, result, args.min_support)
-    except (ValueError, KeyError, TypeError, OSError) as error:
+        if result.unplaced:
+            raise ValueError(f"Cannot fit on empty pallet: {result.unplaced[0]}")
+        audit = validate_batch(pallet, boxes, result, args.min_support, planner)
+        unknown = set(job['boxes']) - weights.keys()
+        if unknown:
+            audit['warnings'].append('Масса не проверена полностью. Нет weight (кг) для ' + ', '.join(sorted(unknown)))
+        if result.added and not world['empty_box_allowed']:
+            audit['errors'].append('Added boxes forbidden')
+            audit['valid'] = False
+    except (yaml.YAMLError, AttributeError, ValueError, KeyError, TypeError, OSError) as error:
         parser.error(str(error))
     args.output.mkdir(parents=True, exist_ok=True)
     artifacts = {
@@ -364,7 +317,8 @@ def main(argv=None):
             'instance_id': box.instance_id, 'sku': box.content_id,
             'width': box.width*1000, 'length': box.length*1000, 'height': box.height*1000,
         } for box in boxes+result.added]),
-        'plan.json': {'units': 'm', 'pallet': asdict(pallet), 'strategy': result.strategy, 'settings': {
+        'plan.json': {'units': 'm', 'pallet': asdict(pallet), 'strategy': result.strategy, 'passes': planner.history, 'settings': {
+            'limitations': limits,
             'gap': planner.gap, 'edge_margin': planner.edge_margin, 'min_support': planner.min_support,
             'min_layer_fill': planner.min_layer_fill,
             'ship_all': planner.ship_all,
@@ -385,7 +339,9 @@ def main(argv=None):
     }
     for filename, data in artifacts.items():
         (args.output/filename).write_text(json.dumps(data, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
-    (args.output/'layout.html').write_text(render_html(pallet, result, audit, boxes), encoding='utf-8')
+    (args.output/'layout.html').write_text(render_html(pallet, result, audit, boxes, catalog['boxes']), encoding='utf-8')
+    from viewer import summary
+    (args.output/'index.html').write_text(summary(document, result, audit, planner.history), encoding='utf-8')
     events = [{'event': 'job_started', 'input_boxes': len(boxes),
                'added_boxes': len(result.added), 'baseline_pallets': result.baseline_pallets,
                'strategy': result.strategy,
@@ -415,12 +371,17 @@ def main(argv=None):
     delivered = sum(p.instance_id in original_ids for plan in result.pallets for p in plan)
     print(f'Original boxes delivered: {delivered}/{len(boxes)}; added: {len(result.added)} (count cap: {args.max_additions})')
     print(f'Validation: {"PASS" if audit["valid"] else "FAIL"}; errors: {len(audit["errors"])}; warnings: {len(audit["warnings"])}')
-    print(f'View: {args.output / "layout.html"}')
+    print(f'View: {args.output / "index.html"}')
     print(f'Time: planning {planning_seconds:.2f}s; validation and export {perf_counter()-started-planning_seconds:.2f}s')
     if result.search_limited:
-        print('Time budget reached: best complete layout saved. Use --time-limit 0 for unrestricted search.')
-    if args.open:
-        webbrowser.open((args.output/'layout.html').resolve().as_uri())
+        print('Time budget reached: best complete layout saved. Use time_limit: 0 for unrestricted search.')
+    if not args.no_open:
+        report = (args.output / 'index.html').resolve()
+        try:
+            if not webbrowser.open(report.as_uri()):
+                print(f'Open manually: {report}', file=sys.stderr)
+        except (webbrowser.Error, OSError) as error:
+            print(f'Browser error: {error}. Open manually: {report}', file=sys.stderr)
     return 0 if audit['valid'] and not result.unplaced else 1
 
 

@@ -1,0 +1,81 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Сборка паллет</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eef2f5;color:#142c3c;font:15px/1.55 system-ui}
+main{max-width:1220px;margin:auto;padding:3vw}header,nav,footer{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{justify-content:space-between}a{color:#006f72}h1,h2,p{margin:8px 0}h2{font-size:18px}
+article{display:grid;grid-template-columns: minmax(0,2fr) minmax(300px,1fr);gap:18px;margin:18px 0}
+section,aside{background:white;border-radius:16px;padding:20px;box-shadow:0 4px 18px #18394a08}
+canvas{width:100%;height:clamp(320px,57vh,620px);touch-action:none;cursor:grab;background:radial-gradient(white,#f3f6f9);border-radius:12px;margin:12px 0}
+button,select{font:inherit;color:inherit;background:#edf2f5;border:0;border-radius:8px;padding:8px 14px;cursor:pointer}
+select{background:#123548;color:white}input{flex:1;min-width:80px;accent-color:#008b86}
+small{color:#506373}hr{border:0;border-top:1px solid #dae3e9;margin:18px 0}ul{padding-left:20px}
+i{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:8px}
+#note{color:#945407}#step{font-weight:600} @media(max-width:800px){article{grid-template-columns:1fr}section,aside{padding:12px}}
+</style>
+<main><header><h1>Сборка паллет</h1><nav><a href="layout.html">Полный отчёт</a><a href="plan.json">План JSON</a></nav></header>
+<div id="total"></div><article><section>
+<nav><select id="pick" aria-label="Паллета"></select><button id="reset">Изометрия</button><button id="topView">Сверху</button></nav>
+<canvas id="scene" aria-label="Вращайте паллету перетаскиванием"></canvas>
+<footer><button id="prev" aria-label="Назад">−</button><input id="range" type="range" min="0" aria-label="Шаг сборки"><button id="next" aria-label="Вперёд">+</button><span id="step"></span></footer>
+<p id="current"></p><small>Потяните для вращения · стрелки на ползунке меняют шаг · + обозначает добор</small>
+</section><aside><h2>Вход</h2><div id="inventory"></div><p id="settings"></p><hr>
+<h2>Состояние до и после уплотнения</h2><ul>@passes</ul><hr><h2>Выход</h2><div id="stats"></div>
+<p>@status</p><small id="note">@notes</small></aside></article></main>
+<script>
+const {job,plans}=@data;
+const $=id=>document.getElementById(id), c=$('scene'),ctx=c.getContext('2d'),r=$('range'),pick=$('pick');
+const W=job.pallet.width/1000,L=job.pallet.length/1000,B=(job.pallet.base_height||0)/1000;
+const colors=new Map(), world=job.config.world_settings;
+$('total').textContent=plans.length+' паллет · '+job.boxes.reduce((n,b)=>n+b.quantity,0)+' исходных коробок · '+job.pallet.width+' × '+job.pallet.length+' мм';
+for(const b of job.boxes){
+ colors.set(b.sku,b.color||'#28798b');
+ const row=document.createElement('div'), dot=document.createElement('i');
+ dot.style.background=colors.get(b.sku);row.append(dot,b.sku+' · '+[b.length,b.width,b.height].join(' × ')+' мм / '+b.quantity);$('inventory').append(row)
+}
+$('settings').textContent='Зазор '+world.gap_btw_boxes+' мм · край '+world.gap_from_edge+' мм · слой '+world.precent_of_layer_filling+'% · опора '+world.precent_of_box_support+'% · добор '+(world.empty_box_allowed?'разрешён':'запрещён');
+plans.forEach((p,i)=>pick.add(new Option('Паллета '+(i+1),i)));
+let yaw=.65, tilt=.53, plan,H;
+function draw(){
+ const n=+r.value,w=c.clientWidth,h=c.clientHeight,d=devicePixelRatio;
+ c.width=w*d;c.height=h*d;ctx.scale(d,d);
+ const a=Math.cos(yaw),b=Math.sin(yaw),u=Math.sin(tilt),v=Math.cos(tilt);
+ const scale=.86*Math.min(w/(Math.abs(a)*W+Math.abs(b)*L),h/((Math.abs(b)*W+Math.abs(a)*L)*u+(H+B)*v));
+ const point=([x,y,z])=>[w/2+scale*(a*x-b*y),h/2+scale*((b*x+a*y)*u-(z-(H-B)/2)*v)];
+ function box(p,label,color){
+  const x=p.x,y=p.y,z=p.z,X=p.width/2,Y=p.length/2,Z=p.height/2;
+  const sx=x+Math.sign(b)*X,sy=y+Math.sign(a)*Y;
+  function face(vertices,shade){
+   ctx.beginPath();vertices.map(point).forEach(([i,j])=>ctx.lineTo(i,j));ctx.closePath();
+   ctx.fillStyle=color;ctx.fill();ctx.fillStyle='rgba(12,28,47,'+shade+')';ctx.fill();ctx.strokeStyle='#ffffffaa';ctx.lineWidth=.85;ctx.stroke()
+  }
+  face([[sx,y-Y,z-Z],[sx,y+Y,z-Z],[sx,y+Y,z+Z],[sx,y-Y,z+Z]],.32);
+  face([[x-X,sy,z-Z],[x+X,sy,z-Z],[x+X,sy,z+Z],[x-X,sy,z+Z]],.16);
+  face([[x-X,y-Y,z+Z],[x+X,y-Y,z+Z],[x+X,y+Y,z+Z],[x-X,y+Y,z+Z]],0);
+  if(label){
+   ctx.font='bold '+Math.min(16,scale*Math.min(X,Y)*.75)+'px system-ui';ctx.textAlign='center';ctx.textBaseline='middle';
+   const pos=point(tilt>.85?[x,y,z+Z]:Math.abs(a)>Math.abs(b)?[x,sy,z]:[sx,y,z]);
+   ctx.strokeStyle='#172c3c99';ctx.lineWidth=2;ctx.strokeText(label,...pos);ctx.fillStyle='white';ctx.fillText(label,...pos)
+  }
+ }
+ box({x:0,y:0,z:-B/2,width:W,length:L,height:B},'','#ccab78');
+ const visible=plan.slice(0,n);
+ visible.map((p,i)=>({p,i})).sort(({p},{p:q})=>p.layer-q.layer||b*(p.x-q.x)+a*(p.y-q.y)).forEach(({p,i})=>box(p,(p.extra?'+':'')+(i+1),colors.get(p.content_id)));
+ $('step').textContent=n+' / '+plan.length;
+ const last=visible.at(-1);
+ $('current').textContent=last?'Слой '+(last.layer+1)+' · '+last.content_id+' · '+last.instance_id:'Пустой поддон';
+ $('stats').replaceChildren();
+ const volume=plan.reduce((s,p)=>s+p.width*p.length*p.height,0);
+ $('stats').append('Высота с поддоном '+Math.round((H+B)*1000)+' мм · объём '+(100*volume/(W*L*(job.pallet.max_height/1000-B))).toFixed(1)+'%');
+ for(const sku of new Set(plan.map(p=>p.content_id))){
+  const row=document.createElement('div'),count=xs=>xs.filter(p=>p.content_id===sku).length;
+  row.textContent=sku+' · уложено '+count(visible)+' из '+count(plan);$('stats').append(row)
+ }
+}
+function select(){plan=plans[+pick.value];H=Math.max(...plan.map(p=>p.z+p.height/2));r.max=r.value=plan.length;r.value=plan.length;draw()}
+pick.onchange=select;r.oninput=draw;$('prev').onclick=()=>{r.stepDown();draw()};$('next').onclick=()=>{r.stepUp();draw()};
+$('reset').onclick=()=>{yaw=.65;tilt=.53;draw()};$('topView').onclick=()=>{yaw=0;tilt=Math.PI/2;draw()};
+c.onpointerdown=e=>c.setPointerCapture(e.pointerId);
+c.onpointermove=e=>{if(c.hasPointerCapture(e.pointerId)){yaw+=e.movementX*.01;tilt=Math.max(.08,Math.min(Math.PI/2,tilt+e.movementY*.01));draw()}};
+window.onresize=draw;select()
+</script></html>

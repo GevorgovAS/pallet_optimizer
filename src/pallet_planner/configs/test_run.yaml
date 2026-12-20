@@ -1,0 +1,34 @@
+# Вход прогона. Имена коробок и паллеты — из default_types.yaml.
+# Пример: red 50, yellow 7, green 55, black 71, orange 30.
+
+types: src/pallet_planner/configs/default_types.yaml
+output: reports/batch
+
+input_data:
+  pallet: euro
+  boxes:
+    red: 50
+    yellow: 7
+    green: 55
+    black: 71
+    orange: 30
+
+world_settings:
+  gap_btw_boxes: 10
+  gap_from_edge: 10
+  precent_of_layer_filling: 90
+  precent_of_pallet_filling: 90
+  precent_of_box_support: 85
+  empty_box_allowed: true
+
+limitations:
+  max_pallet_height: 1800
+  max_pallet_weight: 1000
+  max_pallet_volume: 1000000
+  max_pallet_boxes: 1000
+  # Паллета законна, если её набор типов — подмножество одной строки.
+  # Тип, которого нет ни в одной строке, класть некуда.
+  box_in_pallet_allowed:
+    - [red, yellow, green, black, orange]
+  time_limit: 100
+
