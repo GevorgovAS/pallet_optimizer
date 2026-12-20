@@ -21,23 +21,8 @@ def intersection(a, b):
     return (left, bottom, right, top) if right > left + EPS and top > bottom + EPS else None
 
 
-def hull(points):
-    points = sorted(set(points))
-    def cross(a, b, c):
-        return (b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0])
-    halves = []
-    for sequence in (points, list(reversed(points))):
-        half = []
-        for point in sequence:
-            while len(half) >= 2 and cross(half[-2], half[-1], point) <= 0:
-                half.pop()
-            half.append(point)
-        halves.append(half[:-1])
-    return halves[0] + halves[1]
-
-
 def support(box, below):
-    """Area fraction and centre inside the convex hull of actual contact patches."""
+    """Area fraction and centre on an actual contact patch."""
     return _support_geometry(box.x, box.y, box.width, box.length,
                              tuple(bounds(other) for other in below))
 
@@ -51,11 +36,7 @@ def _support_geometry(x, y, width, length, below, minimum=0.0):
     fraction = min(area / (width*length), 1.0)
     if fraction+EPS < minimum:
         return fraction, False
-    polygon = hull([(x, y) for a, b, c, d in contacts for x in (a, c) for y in (b, d)])
-    inside = len(polygon) >= 3 and all(
-        (b[0]-a[0])*(y-a[1]) - (b[1]-a[1])*(x-a[0]) >= -EPS
-        for a, b in zip(polygon, polygon[1:] + polygon[:1])
-    )
+    inside = any(a-EPS <= x <= c+EPS and b-EPS <= y <= d+EPS for a,b,c,d in contacts)
     return fraction, inside
 
 
@@ -114,7 +95,7 @@ class BatchResult:
 
 class BatchPlanner:
     def __init__(self, gap=0.005, edge_margin=0.01, min_support=0.85, progress=None,
-                 min_layer_fill=0.0, ship_all=False):
+                 min_layer_fill=0.0, ship_all=False, limits=None, weights=None):
         if not all(isfinite(v) for v in (gap, edge_margin, min_support)):
             raise ValueError("Non-finite planner settings")
         if gap < 0 or edge_margin < 0 or not 0 < min_support <= 1:
@@ -126,8 +107,22 @@ class BatchPlanner:
         self.ship_all = ship_all
         self._delivery_addition_budget = 0
         self._delivery_addition_skus = None
+        self.limits = limits or {}
+        self.weights = weights or {}
+        self.history = []
         self.progress = progress
         self._deadline = None
+
+    def fits_limits(self, items):
+        limits = self.limits
+        groups = limits.get('box_in_pallet_allowed')
+        skus = {b.content_id for b in items}
+        return (len(items) <= limits.get('max_pallet_boxes', float('inf'))
+                and (groups is None or any(skus.issubset(group) for group in groups))
+                and sum(self.weights.get(b.content_id, 0) for b in items)
+                    <= limits.get('max_pallet_weight', float('inf')) + EPS
+                and sum(b.width*b.length*b.height for b in items)*1e6
+                    <= limits.get('max_pallet_volume', float('inf')) + EPS)
 
     def _timed_out(self):
         return self._deadline is not None and perf_counter() >= self._deadline
@@ -136,6 +131,7 @@ class BatchPlanner:
              max_addition_area=None, time_limit=0) -> BatchResult:
         if isinstance(time_limit, bool) or not isfinite(time_limit) or time_limit < 0:
             raise ValueError('time_limit must be a non-negative number of seconds')
+        self.history.clear()
         self._deadline = perf_counter()+time_limit if time_limit else None
         if max_additions is not None and (isinstance(max_additions, bool) or not isinstance(max_additions, int) or max_additions < 0):
             raise ValueError('max_additions must be a non-negative integer')
@@ -149,6 +145,8 @@ class BatchPlanner:
         baseline = self._plan(pallet, boxes, 0 if self.ship_all else max_leftovers)
         if self.ship_all:
             best = baseline
+            if not baseline.unplaced and baseline.pallets and not self._timed_out():
+                best = self._layer_trials(pallet, boxes, baseline)
             if (max_additions != 0 and self.min_layer_fill and not baseline.unplaced
                     and not self._timed_out()):
                 if self.progress:
@@ -183,8 +181,112 @@ class BatchPlanner:
         result.baseline_pallets = len(reference.pallets)
         return result
 
+    def _layer_trials(self, pallet, boxes, best):
+        inventory = {b.instance_id: b for b in boxes}
+        groups = {}
+        for plan in best.pallets:
+            for index in sorted({p.layer for p in plan}):
+                layer = [inventory[p.instance_id] for p in plan if p.layer == index]
+                groups.setdefault(layer[0].content_id, []).append(layer)
+        sku = max(groups, key=lambda k: len(groups[k]))
+        dominant = groups.pop(sku)
+        others = [layer for layers in groups.values() for layer in layers]
+
+        def put(targets, layer):
+            target, cells = self._find_space(pallet, targets, layer[0], len(layer), True)
+            if target is None:
+                return False
+            self._append_layer(target, layer, cells)
+            return True
+
+        def consider(plans, name):
+            nonlocal best
+            trial = replace(best, pallets=plans)
+            accepted = self._full_delivery_score(pallet, trial) < self._full_delivery_score(pallet, best)
+            self.history.append(dict(stage=name, before=len(best.pallets), after=len(plans),
+                                     added=0, accepted=accepted))
+            if accepted:
+                best = trial
+
+        # Two stacks cover the 6+4 and 5+5 alternatives without enumerating partitions.
+        n = len(dominant)
+        height_bound = floor((pallet.max_height+EPS)/dominant[0][0].height)
+        for split in range(min(n-1, height_bound), (n-1)//2, -1):
+            if self._timed_out():
+                return best
+            plans = [[], []]
+            for i, layer in enumerate(dominant):
+                target = plans[int(i >= split)]
+                if target:
+                    if not put([target], layer):
+                        break
+                else:
+                    cells = self._layer(pallet, layer[0], len(layer), 0, 0, [])
+                    if len(cells) != len(layer):
+                        break
+                    self._append_layer(target, layer, cells)
+            else:
+                # Try splitting a wide layer before smaller boxes block both stacks.
+                ordered = sorted(others, key=lambda row: (-row[0].width*row[0].length, -len(row)))
+                if ordered:
+                    first, *rest = ordered
+                    mid = (len(first)+1)//2
+                    trial = [list(stack) for stack in plans]
+                    if (len(first) > 1 and put(trial[:1], first[:mid])
+                            and put(trial[1:], first[mid:])):
+                        for row in rest:
+                            if self._timed_out():
+                                return best
+                            if not put(trial, row):
+                                cells = self._layer(pallet, row[0], len(row), 0, 0, [])
+                                if len(cells) != len(row):
+                                    break
+                                trial.append([])
+                                self._append_layer(trial[-1], row, cells)
+                        else:
+                            trial, _ = self._consolidate(pallet, trial, inventory, 0)
+                            consider(trial, f'{sku} {split}+{n-split}, {first[0].content_id} {mid}+{len(first)-mid}')
+                pending = others.copy()
+                while pending:
+                    if self._timed_out():
+                        return best
+                    options = []
+                    for i, layer in enumerate(pending):
+                        target, cells = self._find_space(pallet, plans, layer[0], len(layer), True)
+                        if target is not None:
+                            options.append((cells[0].z+cells[0].height/2, i, target, cells))
+                    if options:
+                        _, i, target, cells = max(options, key=lambda o: o[:2])
+                        self._append_layer(target, pending.pop(i), cells)
+                    else:
+                        layer = pending.pop(0)
+                        cells = self._layer(pallet, layer[0], len(layer), 0, 0, [])
+                        if len(cells) != len(layer):
+                            break
+                        plans.append([])
+                        self._append_layer(plans[-1], layer, cells)
+                else:
+                    consider(plans, f'{sku} {split}+{n-split}')
+
+        before = len(best.pallets)
+        for donor in sorted(best.pallets, key=len):
+            if self._timed_out():
+                break
+            if donor not in best.pallets:
+                continue
+            targets = [list(plan) for plan in best.pallets if plan != donor]
+            for index in sorted({p.layer for p in donor}, reverse=True):
+                layer = [inventory[p.instance_id] for p in donor if p.layer == index]
+                if not put(targets, layer):
+                    break
+            else:
+                best = replace(best, pallets=targets)
+        self.history.append(dict(stage='Перенос целых слоёв', before=before,
+                                 after=len(best.pallets), added=0))
+        return best
+
     def _apply_fill_policy(self, pallet, boxes, result):
-        if not self.min_layer_fill or result.min_layer_fill == self.min_layer_fill:
+        if not self.ship_all and (not self.min_layer_fill or result.min_layer_fill == self.min_layer_fill):
             return result
         inventory = {b.instance_id: b for b in boxes}
         available = {p.instance_id for plan in result.pallets for p in plan}
@@ -244,6 +346,7 @@ class BatchPlanner:
                                             if capacity < minimum else 'Insufficient boxes for another valid layer'),
                                  'max_layer_fill': capacity*box_area/area,
                                  'minimum_count': minimum})
+        before = len(pallets)
         pallets, _ = self._consolidate(pallet, pallets, inventory, 0)
         result = replace(result, pallets=pallets, set_aside=separate, added=added,
                          min_layer_fill=self.min_layer_fill, allow_partial_layers=self.ship_all)
@@ -251,6 +354,9 @@ class BatchPlanner:
             while True:
                 cleaned = self._prune_unused_additions(result)
                 if len(cleaned.added) == len(result.added):
+                    self.history.append(dict(before=before, after=len(cleaned.pallets),
+                                             added=len(cleaned.added), allowed=sorted(self._delivery_addition_skus)
+                                             if self._delivery_addition_skus is not None else None))
                     return cleaned
                 pallets, _ = self._consolidate(pallet, cleaned.pallets, inventory, 0)
                 result = replace(cleaned, pallets=pallets)
@@ -396,6 +502,8 @@ class BatchPlanner:
         pallets, unplaced, pools = [], [], []
         for group in groups:
             template = group[0]
+            if self.ship_all and not self.fits_limits([template]):
+                raise ValueError(f'{template.content_id}: violates pallet limits or whitelist')
             area_bound = max(1, floor((pallet.width*pallet.length+EPS)/(template.width*template.length)))
             empty = self._layer(pallet, template, area_bound, 0, 0.0, [])
             capacity = len(empty)
@@ -403,7 +511,7 @@ class BatchPlanner:
                 unplaced.extend({'instance_id': b.instance_id, 'reason': 'Does not fit an empty pallet'} for b in group)
                 continue
             pools.append({'boxes': list(group), 'capacity': capacity})
-        if self.min_layer_fill:
+        if self.min_layer_fill or self.ship_all:
             pending = [{'instance_id': b.instance_id, 'content_id': b.content_id}
                        for pool in pools for b in pool['boxes']]
             seed = BatchResult([], unplaced, strategy='delivery_first', set_aside=pending)
@@ -522,6 +630,8 @@ class BatchPlanner:
         return max(states.values(), key=lambda value: value[0])[1]
 
     def _single_pallet(self, pallet, boxes):
+        if not self.fits_limits(boxes):
+            return None
         identities = {}
         for box in boxes:
             identities.setdefault(box.content_id, []).append(box.instance_id)
@@ -665,6 +775,8 @@ class BatchPlanner:
     def _find_space(self, pallet, pallets, box, count, full):
         best_target, best_cells, best_score = None, [], None
         for target in pallets:
+            if not self.fits_limits(target + [box]*count):
+                continue
             last_index = target[-1].layer
             below = [p for p in target if p.layer == last_index]
             z = below[0].z + below[0].height/2
@@ -686,6 +798,12 @@ class BatchPlanner:
         geometry = tuple(replace(p, instance_id='', content_id='', layer=0, z=0, height=0) for p in below)
         template = replace(box, instance_id='', mass=None)
         count = min(count, max(1, floor((pallet.width*pallet.length+EPS)/(box.width*box.length))))
+        if self.limits:
+            count = min(count, self.limits['max_pallet_boxes'])
+            while count and not self.fits_limits([box]*count):
+                count -= 1
+            if not count:
+                return []
         cells = self._layer_geometry(pallet, template, count, geometry)
         return [replace(p, layer=index, z=z+box.height/2) for p in cells]
 
@@ -778,7 +896,7 @@ class BatchPlanner:
         return best
 
 
-def validate_batch(pallet: Pallet, boxes: list[Box], result: BatchResult, min_support=0.85):
+def validate_batch(pallet: Pallet, boxes: list[Box], result: BatchResult, min_support=0.85, planner=None):
     """Audit output independently of the packing search, including inventory conservation."""
     errors, warnings, checks, seen = [], [], [], set()
     original_ids = {b.instance_id for b in boxes}
@@ -791,6 +909,8 @@ def validate_batch(pallet: Pallet, boxes: list[Box], result: BatchResult, min_su
             errors.append(f'{b.instance_id}: added box does not match an existing SKU')
     inventory = {b.instance_id: b for b in boxes+result.added}
     for pallet_index, placements in enumerate(result.pallets, 1):
+        if planner and not planner.fits_limits(placements):
+            errors.append(f'pallet {pallet_index}: limits or whitelist violated')
         layers = {}
         for p in placements:
             label = f"pallet {pallet_index}, {p.instance_id}"
@@ -804,7 +924,8 @@ def validate_batch(pallet: Pallet, boxes: list[Box], result: BatchResult, min_su
                     errors.append(f"{label}: SKU or dimensions changed")
             if not all(isfinite(v) for v in (p.x, p.y, p.z, p.width, p.length, p.height)):
                 errors.append(f"{label}: non-finite placement")
-            if abs(p.x)+p.width/2 > pallet.width/2+EPS or abs(p.y)+p.length/2 > pallet.length/2+EPS or p.z-p.height/2 < -EPS or p.z+p.height/2 > pallet.max_height+EPS:
+            margin = planner.edge_margin if planner else 0
+            if margin+abs(p.x)+p.width/2 > pallet.width/2+EPS or margin+abs(p.y)+p.length/2 > pallet.length/2+EPS or p.z-p.height/2 < -EPS or p.z+p.height/2 > pallet.max_height+EPS:
                 errors.append(f"{label}: outside pallet bounds")
             layers.setdefault(p.layer, []).append(p)
         previous, expected_z, previous_area = [], 0.0, float("inf")
@@ -823,7 +944,9 @@ def validate_batch(pallet: Pallet, boxes: list[Box], result: BatchResult, min_su
                 if abs(p.z-p.height/2-expected_z) > EPS:
                     errors.append(f"{p.instance_id}: incorrect support height")
                 for other in layer[i+1:]:
-                    if intersection(bounds(p), bounds(other)):
+                    gap = planner.gap if planner else 0
+                    if (abs(p.x-other.x) < (p.width+other.width)/2+gap-EPS and
+                            abs(p.y-other.y) < (p.length+other.length)/2+gap-EPS):
                         errors.append(f"{p.instance_id}: overlaps {other.instance_id}")
                 fraction, centre = support(p, previous) if previous else (1.0, True)
                 checks.append({"instance_id": p.instance_id, "support_fraction": round(fraction, 6), "centre_supported": centre})
